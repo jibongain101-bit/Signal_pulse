@@ -1,0 +1,33 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Split txt into files
+        run: |
+          F=$(grep -l '^=== FILE: ' *.txt | head -1)
+          if [ -z "$F" ]; then echo "No all-in-one txt found. Files here:"; ls; exit 1; fi
+          echo "Using $F"
+          mkdir -p src
+          awk '{sub(/\r$/,"")}
+          /^=== FILE: .* ===$/ {f=$0; sub(/^=== FILE: /,"",f); sub(/ ===$/,"",f); f="src/" f; d=f; sub(/\/[^\/]*$/,"",d); system("mkdir -p \"" d "\""); printf "" > f; next}
+          f {print > f}' "$F"
+          cd src
+          [ -f settings.gradle.kts ] || printf '%s\n' 'pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }' 'dependencyResolutionManagement { repositories { google(); mavenCentral() } }' 'include(":app")' > settings.gradle.kts
+          [ -f build.gradle.kts ] || printf '%s\n' 'plugins {' ' id("com.android.application") version "8.7.3" apply false' ' id("org.jetbrains.kotlin.android") version "2.0.21" apply false' ' id("org.jetbrains.kotlin.plugin.compose") version "2.0.21" apply false' ' id("com.google.devtools.ksp") version "2.0.21-1.0.28" apply false' '}' > build.gradle.kts
+          [ -f gradle.properties ] || printf '%s\n' 'android.useAndroidX=true' 'org.gradle.jvmargs=-Xmx3g' > gradle.properties
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.10.2
+      - run: gradle assembleDebug
+        working-directory: src
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-debug
+          path: src/app/build/outputs/apk/debug/*.apk
