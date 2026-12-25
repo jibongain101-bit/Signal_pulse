@@ -1,0 +1,630 @@
+=== FILE: app/build.gradle.kts ===
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
+    id("com.google.devtools.ksp")
+}
+android {
+    namespace = "com.signalpulse.radar"
+    compileSdk = 35
+    defaultConfig {
+        applicationId = "com.signalpulse.radar"
+        minSdk = 26
+        targetSdk = 35
+        versionCode = 1
+        versionName = "1.0"
+    }
+    buildFeatures { compose = true }
+    compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+    kotlinOptions { jvmTarget = "17" }
+}
+dependencies {
+    implementation(platform("androidx.compose:compose-bom:2024.12.01"))
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.activity:activity-compose:1.9.3")
+    implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
+    implementation("androidx.room:room-ktx:2.6.1")
+    ksp("androidx.room:room-compiler:2.6.1")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("com.google.android.gms:play-services-location:21.3.0")
+    implementation("com.google.android.gms:play-services-ads:23.6.0")
+    implementation("org.osmdroid:osmdroid-android:6.1.18")
+}
+=== FILE: app/src/main/AndroidManifest.xml ===
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <uses-permission android:name="android.permission.INTERNET"/>
+  <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+  <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
+  <uses-permission android:name="android.permission.READ_PHONE_STATE"/>
+  <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>
+  <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
+  <application android:icon="@drawable/ic_app" android:label="SignalPulse" android:theme="@android:style/Theme.Material.NoActionBar">
+    <meta-data android:name="com.google.android.gms.ads.APPLICATION_ID" android:value="ca-app-pub-3940256099942544~3347511713"/>
+    <activity android:name=".MainActivity" android:exported="true">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN"/>
+        <category android:name="android.intent.category.LAUNCHER"/>
+      </intent-filter>
+    </activity>
+  </application>
+</manifest>
+=== FILE: app/src/main/java/com/signalpulse/radar/Data.kt ===
+package com.signalpulse.radar
+
+import android.content.Context
+import androidx.room.*
+import kotlinx.coroutines.flow.Flow
+
+@Entity
+data class Record(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val time: Long = System.currentTimeMillis(),
+    val carrier: String, val dbm: Int?,
+    val down: Double? = null, val up: Double? = null,
+    val ping: Double? = null, val jitter: Double? = null,
+    val lat: Double? = null, val lon: Double? = null,
+    val slot: String = "SIM 1"
+)
+
+@Dao
+interface RecordDao {
+    @Query("SELECT * FROM Record ORDER BY time DESC") fun all(): Flow<List<Record>>
+    @Insert suspend fun add(r: Record)
+    @Delete suspend fun delete(r: Record)
+    @Query("DELETE FROM Record") suspend fun clear()
+}
+
+@Database(entities = [Record::class], version = 2, exportSchema = false)
+abstract class Db : RoomDatabase() {
+    abstract fun dao(): RecordDao
+    companion object {
+        @Volatile private var db: Db? = null
+        fun get(c: Context) = db ?: synchronized(this) {
+            db ?: Room.databaseBuilder(c.applicationContext, Db::class.java, "pulse.db").fallbackToDestructiveMigration().build().also { db = it }
+        }
+    }
+}
+=== FILE: app/src/main/java/com/signalpulse/radar/MainActivity.kt ===
+package com.signalpulse.radar
+
+import android.Manifest
+import android.media.AudioManager
+import android.media.ToneGenerator
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.*
+import androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions
+import androidx.activity.viewModels
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.*
+import androidx.compose.ui.geometry.*
+import androidx.compose.ui.graphics.*
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.*
+import androidx.compose.ui.unit.*
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.delay
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import com.google.android.gms.ads.MobileAds
+import java.text.DateFormat
+
+val Green = Color(0xFF22C55E); val Amber = Color(0xFFF59E0B); val Red = Color(0xFFEF4444)
+val Muted = Color(0xFF9CA3AF)
+fun color(dbm: Int?) = when { dbm == null -> Muted; dbm > -85 -> Green; dbm >= -105 -> Amber; else -> Red }
+
+class MainActivity : ComponentActivity() {
+    private val vm: MainViewModel by viewModels()
+    override fun onStop() { vm.cancel(); super.onStop() }
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        MobileAds.initialize(this)
+        setContent {
+            val ask = rememberLauncherForActivityResult(RequestMultiplePermissions()) {}
+            LaunchedEffect(Unit) { ask.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.READ_PHONE_STATE)) }
+            MaterialTheme(darkColorScheme(primary = Green, background = Color(0xFF0E1013),
+                surface = Color(0xFF171A20), surfaceContainer = Color(0xFF171A20),
+                outline = Color(0xFF252A34), onSurface = Color(0xFFF3F4F6))) {
+                var tab by remember { mutableIntStateOf(0) }
+                Scaffold(topBar = {
+                    Row(Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 16.dp),
+                        Arrangement.SpaceBetween, Alignment.CenterVertically) {
+                        Text(if (vm.active) "Scanning ON" else "Scanning OFF", color = if (vm.active) Green else Muted)
+                        Switch(vm.active, { vm.power(it) })
+                    }
+                }, bottomBar = {
+                    Column {
+                    Banner()
+                    Spacer(Modifier.height(8.dp))
+                    NavigationBar {
+                        listOf("Radar" to "◎", "Speed" to "⚡", "Map" to "⌖", "History" to "☰").forEachIndexed { i, (name, icon) ->
+                            NavigationBarItem(tab == i, { tab = i }, { Text(icon) }, label = { Text(name) })
+                        }
+                    }
+                    }
+                }) { pad ->
+                    Box(Modifier.padding(pad).padding(16.dp).fillMaxSize()) {
+                        when (tab) { 0 -> Radar(vm); 1 -> SpeedScreen(vm); 2 -> MapScreen(vm); else -> History(vm) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun Gauge(fraction: Float, tint: Color, value: String, unit: String) {
+    val f by animateFloatAsState(fraction.coerceIn(0f, 1f), label = "gauge")
+    Box(Modifier.fillMaxWidth().height(180.dp), Alignment.BottomCenter) {
+        Canvas(Modifier.size(300.dp, 180.dp)) {
+            val s = Stroke(18.dp.toPx(), cap = StrokeCap.Round)
+            val o = Offset(s.width, s.width)
+            val d = Size(size.width - 2 * s.width, size.width - 2 * s.width)
+            drawArc(Color(0xFF252A34), 180f, 180f, false, o, d, style = s)
+            drawArc(tint, 180f, 180f * f, false, o, d, style = s)
+        }
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(value, fontSize = 48.sp, color = tint); Text(unit, color = Muted)
+        }
+    }
+}
+
+@Composable
+fun Radar(vm: MainViewModel) {
+    var cell by remember { mutableStateOf(Cell()) }
+    var wifi by remember { mutableStateOf<Wifi?>(null) }
+    var finder by remember { mutableStateOf(false) }
+    var sims by remember { mutableStateOf(emptyList<Sim>()) }
+    val owner = LocalLifecycleOwner.current
+    val haptic = LocalHapticFeedback.current
+    LaunchedEffect(owner, vm.active) {
+        if (!vm.active) cell = Cell() else owner.repeatOnLifecycle(Lifecycle.State.STARTED) { vm.monitor.cell().collect { cell = it; vm.cellDbm = it.dbm } }
+    }
+    LaunchedEffect(owner, vm.active) {
+        if (!vm.active) { wifi = null; sims = emptyList() } else owner.repeatOnLifecycle(Lifecycle.State.STARTED) { while (true) { wifi = vm.monitor.wifi(); sims = vm.monitor.sims(); delay(1000) } }
+    }
+    val dbm = wifi?.rssi ?: cell.dbm
+    val latest by rememberUpdatedState(dbm)
+    LaunchedEffect(finder, owner, vm.active) {
+        if (finder && vm.active) owner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            val tone = runCatching { ToneGenerator(AudioManager.STREAM_MUSIC, 40) }.getOrNull()
+            try {
+                while (true) {
+                    if (vm.sound) tone?.startTone(ToneGenerator.TONE_PROP_BEEP, 60)
+                    if (vm.haptic) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    delay(((-(latest ?: -120) - 50) * 18L).coerceIn(150, 1200))
+                }
+            } finally { tone?.release() }
+        }
+    }
+    val quality = when { dbm == null -> "No signal"; dbm > -70 -> "Excellent"; dbm > -85 -> "Good"; dbm >= -105 -> "Fair"; else -> "Poor" }
+    Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        Gauge(((dbm ?: -125) + 125) / 80f, color(dbm), if (dbm == null) "--" else if (vm.percent) "${((dbm + 125) * 100 / 80).coerceIn(0, 100)}" else "$dbm", if (vm.percent) "%" else "dBm")
+        Text("$quality · ${if (wifi != null) "Wi-Fi" else cell.type}", color = color(dbm))
+        Card(Modifier.fillMaxWidth()) {
+            Text("${vm.monitor.carrier}: ${cell.dbm ?: "--"} dBm · ${cell.type} · ASU ${cell.asu ?: "--"}", Modifier.padding(16.dp))
+        }
+        Card(Modifier.fillMaxWidth()) {
+            Text(wifi?.let { "Wi-Fi: ${it.rssi} dBm · ${it.mbps} Mbps · ${if (it.mhz > 4900) "5/6 GHz" else "2.4 GHz"}" }
+                ?: "Wi-Fi: not connected", Modifier.padding(16.dp))
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            sims.forEach {
+                Card(Modifier.weight(1f)) { Text("SIM ${it.slot}\n${it.name}\n${it.dbm ?: "--"} dBm", Modifier.padding(10.dp), color = color(it.dbm)) }
+            }
+            Card(Modifier.weight(1f)) { Text("Wi-Fi\n\n${wifi?.rssi ?: "--"} dBm", Modifier.padding(10.dp), color = color(wifi?.rssi)) }
+        }
+        Button({ finder = !finder }, Modifier.fillMaxWidth(), enabled = vm.active) { Text(if (finder) "Stop Room Finder" else "Room Signal Finder") }
+        OutlinedButton({ vm.pin(dbm) }, Modifier.fillMaxWidth(), enabled = vm.active && dbm != null) { Text("Pin Current Spot") }
+    }
+}
+
+fun n(v: Double?) = v?.let { "%.1f".format(it) } ?: "--"
+
+@Composable
+fun SpeedScreen(vm: MainViewModel) {
+    val s = vm.speed
+    Column(verticalArrangement = Arrangement.spacedBy(14.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        Gauge((s.now / 100).toFloat(), Green, n(s.now), "Mbps")
+        Text(s.msg, color = Muted)
+        Text("Download ${n(s.down)}  ·  Upload ${n(s.up)} Mbps")
+        Text("Ping ${n(s.ping)} ms  ·  Jitter ${n(s.jitter)} ms")
+        Button({ if (s.running) vm.cancel() else vm.start(vm.cellDbm) }, Modifier.fillMaxWidth(), enabled = vm.active) {
+            Text(if (s.running) "Cancel" else "Start Speed Test")
+        }
+        Text("Each test can use significant mobile data.", color = Muted)
+    }
+}
+
+@Composable
+fun History(vm: MainViewModel) {
+    val list by vm.records.collectAsStateWithLifecycle(emptyList())
+    var settings by remember { mutableStateOf(false) }
+    if (settings) { Settings(vm) { settings = false }; return }
+    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        item { Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween) {
+            TextButton({ vm.clear() }, enabled = list.isNotEmpty()) { Text("Clear all") }
+            TextButton({ settings = true }) { Text("⚙ Settings") }
+        } }
+        items(list, key = { it.id }) { r ->
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(12.dp)) {
+                    Text("${r.carrier} · ${r.dbm ?: "--"} dBm", color = color(r.dbm))
+                    if (r.down != null) Text("↓ ${n(r.down)}  ↑ ${n(r.up)} Mbps · ${n(r.ping)} ms")
+                    Text(DateFormat.getDateTimeInstance().format(r.time), color = Muted)
+                    TextButton({ vm.delete(r) }) { Text("Delete") }
+                }
+            }
+        }
+    }
+}
+=== FILE: app/src/main/java/com/signalpulse/radar/MainViewModel.kt ===
+@file:Suppress("MissingPermission")
+package com.signalpulse.radar
+
+import android.app.Application
+import androidx.compose.runtime.*
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.google.android.gms.location.*
+import kotlinx.coroutines.*
+import kotlin.coroutines.resume
+
+data class Speed(val running: Boolean = false, val now: Double = 0.0, val down: Double? = null,
+    val up: Double? = null, val ping: Double? = null, val jitter: Double? = null, val msg: String = "")
+
+class MainViewModel(app: Application) : AndroidViewModel(app) {
+    val monitor = SignalMonitor(app)
+    private val dao = Db.get(app).dao()
+    private val engine = SpeedTestEngine()
+    val records = dao.all()
+    private val prefs = app.getSharedPreferences("p", 0)
+    var sound by mutableStateOf(prefs.getBoolean("sound", true))
+    var haptic by mutableStateOf(prefs.getBoolean("haptic", true))
+    var percent by mutableStateOf(prefs.getBoolean("percent", false))
+    var timeout by mutableStateOf(prefs.getInt("timeout", 30))
+    var active by mutableStateOf(prefs.getBoolean("active", true))
+    fun power(on: Boolean) { active = on; if (!on) cancel(); save() }
+    fun save() = prefs.edit().putBoolean("sound", sound).putBoolean("haptic", haptic)
+        .putBoolean("percent", percent).putInt("timeout", timeout).putBoolean("active", active).apply()
+    var cellDbm: Int? = null
+    var speed by mutableStateOf(Speed()); private set
+    private var job: Job? = null
+
+    suspend fun location() = suspendCancellableCoroutine<android.location.Location?> { cont ->
+        try {
+            LocationServices.getFusedLocationProviderClient(getApplication<Application>())
+                .getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, null)
+                .addOnCompleteListener { cont.resume(if (it.isSuccessful) it.result else null) }
+        } catch (e: SecurityException) { cont.resume(null) }
+    }
+
+    fun pin(dbm: Int?) = viewModelScope.launch {
+        val l = location()
+        val slot = monitor.slot()
+        dao.add(Record(slot = slot, carrier = if (slot == "Wi-Fi") slot else monitor.carrier, dbm = dbm, lat = l?.latitude, lon = l?.longitude))
+    }
+
+    fun start(dbm: Int?) {
+        job = viewModelScope.launch {
+            speed = Speed(running = true, msg = "Ping…")
+            try {
+                val wifi = monitor.wifi()
+                val slot = monitor.slot()
+                engine.timeout = timeout.toLong()
+                val (p, j) = engine.ping()
+                speed = speed.copy(ping = p, jitter = j, msg = "Download…")
+                val d = engine.measure(false) { speed = speed.copy(now = it) }
+                speed = speed.copy(down = d, now = 0.0, msg = "Upload…")
+                val u = engine.measure(true) { speed = speed.copy(now = it) }
+                speed = speed.copy(up = u, now = u, running = false, msg = "Done")
+                val l = location()
+                dao.add(Record(slot = slot, carrier = if (wifi != null) "Wi-Fi" else monitor.carrier,
+                    dbm = wifi?.rssi ?: dbm, down = d, up = u, ping = p, jitter = j,
+                    lat = l?.latitude, lon = l?.longitude))
+            } catch (e: CancellationException) { throw e
+            } catch (e: Exception) {
+                speed = speed.copy(running = false, msg = "Test failed. Check your internet connection.")
+            }
+        }
+    }
+
+    fun cancel() {
+        if (!speed.running) return
+        job?.cancel(); engine.cancel()
+        speed = Speed(msg = "Cancelled")
+    }
+
+    fun delete(r: Record) = viewModelScope.launch { dao.delete(r) }
+    fun clear() = viewModelScope.launch { dao.clear() }
+}
+=== FILE: app/src/main/java/com/signalpulse/radar/Screens.kt ===
+package com.signalpulse.radar
+
+import android.graphics.drawable.GradientDrawable
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.*
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.google.android.gms.ads.*
+import java.text.DateFormat
+import kotlinx.coroutines.launch
+import org.osmdroid.config.Configuration
+import org.osmdroid.tileprovider.tilesource.TileSourceFactory
+import org.osmdroid.util.GeoPoint
+import org.osmdroid.views.MapView
+import org.osmdroid.views.overlay.CopyrightOverlay
+import org.osmdroid.views.overlay.Marker
+
+@Composable
+fun Banner() = AndroidView(
+    factory = {
+        AdView(it).apply {
+            setAdSize(AdSize.BANNER)
+            adUnitId = "ca-app-pub-3940256099942544/6300978111"
+            loadAd(AdRequest.Builder().build())
+        }
+    },
+    modifier = Modifier.fillMaxWidth().height(50.dp),
+    onRelease = { it.destroy() }
+)
+
+@Composable
+fun MapScreen(vm: MainViewModel) {
+    val ctx = LocalContext.current
+    val records by vm.records.collectAsStateWithLifecycle(emptyList())
+    var filter by remember { mutableStateOf("All") }
+    var picked by remember { mutableStateOf<Record?>(null) }
+    val scope = rememberCoroutineScope()
+    val map = remember {
+        Configuration.getInstance().userAgentValue = ctx.packageName
+        MapView(ctx).apply {
+            setTileSource(TileSourceFactory.MAPNIK)
+            setMultiTouchControls(true)
+            controller.setZoom(16.0)
+            controller.setCenter(GeoPoint(23.8103, 90.4125))
+            overlays.add(CopyrightOverlay(ctx))
+        }
+    }
+    suspend fun center() { vm.location()?.let { map.controller.animateTo(GeoPoint(it.latitude, it.longitude)) } }
+    LaunchedEffect(Unit) { if (vm.active) center() }
+    LifecycleResumeEffect(map) { map.onResume(); onPauseOrDispose { map.onPause() } }
+    DisposableEffect(map) { onDispose { map.onDetach() } }
+
+    Column {
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf("All", "SIM 1", "SIM 2", "Wi-Fi").forEach {
+                FilterChip(filter == it, { filter = it; picked = null }, { Text(it) })
+            }
+        }
+        Box(Modifier.weight(1f).clipToBounds()) {
+            AndroidView({ map }, Modifier.fillMaxSize(), update = { view ->
+                view.overlays.removeAll { it is Marker }
+                records.filter { filter == "All" || it.slot == filter }.forEach { r ->
+                    if (r.lat != null && r.lon != null) view.overlays.add(Marker(view).apply {
+                        position = GeoPoint(r.lat, r.lon)
+                        icon = GradientDrawable().apply {
+                            shape = GradientDrawable.OVAL
+                            setColor(color(r.dbm).toArgb()); setSize(48, 48)
+                        }
+                        setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                        setOnMarkerClickListener { _, _ -> picked = r; true }
+                    })
+                }
+                view.invalidate()
+            })
+            SmallFloatingActionButton({ if (vm.active) scope.launch { center() } }, Modifier.align(Alignment.TopEnd).padding(8.dp)) { Text("◎") }
+            picked?.let { r ->
+                Card(onClick = { picked = null }, modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(8.dp)) {
+                    Text("${r.carrier} (${r.slot}) · ${r.dbm ?: "--"} dBm\n↓ ${n(r.down)}  ↑ ${n(r.up)} Mbps\n" +
+                        DateFormat.getDateTimeInstance().format(r.time), Modifier.padding(14.dp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Toggle(label: String, on: Boolean, set: (Boolean) -> Unit) =
+    Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) { Text(label); Switch(on, set) }
+
+@Composable
+fun Settings(vm: MainViewModel, back: () -> Unit) = Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    TextButton(back) { Text("← Back") }
+    Toggle("Room Finder sound", vm.sound) { vm.sound = it; vm.save() }
+    Toggle("Room Finder haptic", vm.haptic) { vm.haptic = it; vm.save() }
+    Toggle("Show signal as percentage", vm.percent) { vm.percent = it; vm.save() }
+    Text("Speed test server: Cloudflare · request timeout")
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        listOf(15, 30, 60).forEach { FilterChip(vm.timeout == it, { vm.timeout = it; vm.save() }, { Text("$it s") }) }
+    }
+    Text("Battery: the app creates no background service or scheduled work of its own.")
+}
+=== FILE: app/src/main/java/com/signalpulse/radar/SignalMonitor.kt ===
+@file:Suppress("DEPRECATION", "MissingPermission")
+package com.signalpulse.radar
+
+import android.content.Context
+import android.net.*
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.telephony.*
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.callbackFlow
+
+data class Cell(val dbm: Int? = null, val type: String = "--", val asu: Int? = null)
+data class Sim(val slot: Int, val name: String, val dbm: Int?)
+data class Wifi(val rssi: Int, val mbps: Int, val mhz: Int)
+
+class SignalMonitor(private val c: Context) {
+    private val tm = c.getSystemService(TelephonyManager::class.java).let {
+        val id = SubscriptionManager.getDefaultDataSubscriptionId()
+        if (id >= 0) it.createForSubscriptionId(id) else it
+    }
+    val carrier: String get() = tm.networkOperatorName.ifBlank { "No SIM" }
+
+    private fun read(s: SignalStrength?): Cell {
+        val cs: CellSignalStrength? = if (Build.VERSION.SDK_INT >= 29) s?.cellSignalStrengths?.firstOrNull() else {
+            try {
+                when (val i = tm.allCellInfo?.firstOrNull { it.isRegistered }) {
+                    is CellInfoLte -> i.cellSignalStrength
+                    is CellInfoWcdma -> i.cellSignalStrength
+                    is CellInfoGsm -> i.cellSignalStrength
+                    is CellInfoCdma -> i.cellSignalStrength
+                    else -> null
+                }
+            } catch (e: SecurityException) { null }
+        }
+        if (cs == null || cs.dbm !in -150..-20) return Cell()
+        val type = when {
+            Build.VERSION.SDK_INT >= 29 && cs is CellSignalStrengthNr -> "5G NR"
+            cs is CellSignalStrengthLte -> "4G LTE"
+            cs is CellSignalStrengthWcdma -> "3G"
+            else -> "2G"
+        }
+        return Cell(cs.dbm, type, cs.asuLevel)
+    }
+
+    fun cell() = callbackFlow {
+        if (Build.VERSION.SDK_INT >= 31) {
+            val cb = object : TelephonyCallback(), TelephonyCallback.SignalStrengthsListener {
+                override fun onSignalStrengthsChanged(signalStrength: SignalStrength) { trySend(read(signalStrength)) }
+            }
+            tm.registerTelephonyCallback(c.mainExecutor, cb)
+            awaitClose { tm.unregisterTelephonyCallback(cb) }
+        } else {
+            val l = object : PhoneStateListener() {
+                override fun onSignalStrengthsChanged(signalStrength: SignalStrength?) { trySend(read(signalStrength)) }
+            }
+            tm.listen(l, PhoneStateListener.LISTEN_SIGNAL_STRENGTHS)
+            awaitClose { tm.listen(l, PhoneStateListener.LISTEN_NONE) }
+        }
+    }
+
+    private val subs = c.getSystemService(SubscriptionManager::class.java)
+    fun sims(): List<Sim> = try {
+        subs.activeSubscriptionInfoList.orEmpty().map {
+            val t = tm.createForSubscriptionId(it.subscriptionId)
+            Sim(it.simSlotIndex + 1, it.carrierName.toString(),
+                if (Build.VERSION.SDK_INT >= 29) read(t.signalStrength).dbm else null)
+        }
+    } catch (e: SecurityException) { emptyList() }
+
+    fun slot(): String = if (wifi() != null) "Wi-Fi" else try {
+        val info = subs.getActiveSubscriptionInfo(SubscriptionManager.getDefaultDataSubscriptionId())
+        "SIM ${(info?.simSlotIndex ?: 0) + 1}"
+    } catch (e: SecurityException) { "SIM 1" }
+
+    fun wifi(): Wifi? {
+        val cm = c.getSystemService(ConnectivityManager::class.java)
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return null
+        if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return null
+        val i = c.applicationContext.getSystemService(WifiManager::class.java).connectionInfo
+        return Wifi(i.rssi, i.linkSpeed, i.frequency)
+    }
+}
+=== FILE: app/src/main/java/com/signalpulse/radar/SpeedTestEngine.kt ===
+package com.signalpulse.radar
+
+import kotlinx.coroutines.*
+import okhttp3.*
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
+
+class SpeedTestEngine {
+    private val http = OkHttpClient.Builder().callTimeout(30, TimeUnit.SECONDS).build()
+    var timeout = 30L
+    fun cancel() = http.dispatcher.cancelAll()
+
+    private fun <T> call(r: Request, use: (Response) -> T): T = http.newBuilder().callTimeout(timeout, TimeUnit.SECONDS).build().newCall(r).execute().use {
+        if (!it.isSuccessful) throw IOException("HTTP ${it.code}")
+        use(it)
+    }
+
+    suspend fun ping(): Pair<Double, Double> = withContext(Dispatchers.IO) {
+        val req = Request.Builder().url("https://1.1.1.1/cdn-cgi/trace").build()
+        val t = List(6) {
+            ensureActive()
+            val start = System.nanoTime()
+            call(req) { it.body!!.string() }
+            (System.nanoTime() - start) / 1e6
+        }.drop(1)
+        t.average() to t.zipWithNext { a, b -> abs(a - b) }.average()
+    }
+
+    suspend fun measure(upload: Boolean, live: (Double) -> Unit): Double = coroutineScope {
+        val bytes = AtomicLong()
+        val start = System.nanoTime()
+        val end = start + 8_000_000_000L
+        fun mbps() = bytes.get() * 8000.0 / (System.nanoTime() - start)
+        val body = ByteArray(1_000_000).toRequestBody()
+        val req = Request.Builder().apply {
+            if (upload) url("https://speed.cloudflare.com/__up").post(body)
+            else url("https://speed.cloudflare.com/__down?bytes=10000000")
+        }.build()
+        val jobs = List(4) {
+            launch(Dispatchers.IO) {
+                try {
+                    while (isActive && System.nanoTime() < end) call(req) { res ->
+                        if (upload) bytes.addAndGet(1_000_000) else {
+                            val buf = ByteArray(16384)
+                            val input = res.body!!.byteStream()
+                            while (isActive && System.nanoTime() < end) {
+                                val n = input.read(buf)
+                                if (n < 0) break
+                                bytes.addAndGet(n.toLong())
+                            }
+                        }
+                    }
+                } catch (e: IOException) { ensureActive() }
+            }
+        }
+        while (jobs.any { it.isActive }) { delay(250); live(mbps()) }
+        if (bytes.get() == 0L) throw IOException("No data transferred")
+        mbps()
+    }
+}
+=== FILE: app/src/main/res/drawable/ic_app.xml ===
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="48dp" android:height="48dp" android:viewportWidth="48" android:viewportHeight="48">
+  <path android:fillColor="#0E1013" android:pathData="M0,0h48v48h-48z"/>
+  <path android:fillColor="#22C55E" android:pathData="M10,30h6v8h-6zM21,22h6v16h-6zM32,12h6v26h-6z"/>
+</vector>
+=== FILE: build.gradle.kts ===
+plugins {
+    id("com.android.application") version "8.7.3" apply false
+    id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+    id("org.jetbrains.kotlin.plugin.compose") version "2.0.21" apply false
+    id("com.google.devtools.ksp") version "2.0.21-1.0.28" apply false
+}
+=== FILE: gradle.properties ===
+android.useAndroidX=true
+org.gradle.jvmargs=-Xmx3g
+=== FILE: settings.gradle.kts ===
+pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+rootProject.name = "SignalPulse"
+include(":app")
